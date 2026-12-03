@@ -1,0 +1,128 @@
+name: Firebase runtime independent verification (public packages only)
+on:
+  workflow_dispatch:
+    inputs:
+      free_quota_confirmed:
+        description: 'Free quota available and paid usage blocked; verify public runtime only'
+        type: boolean
+        required: true
+        default: false
+permissions:
+  actions: read
+concurrency:
+  group: runtime-provenance-only
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: ${{ inputs.free_quota_confirmed == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      FIREBASE_CLI_DISABLE_TELEMETRY: 'true'
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Read prior public artifact as immutable reference (no checkout)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/public-runtime-provenance"
+          mkdir -p "$W/reference" "$W/rebuild" "$W/evidence" "$W/home"
+          test "$GITHUB_REPOSITORY" = 'Yuthz-kit/firebase-runtime-sandbox'
+          curl --fail --silent --show-error --location --max-time 120 --proto '=https' --proto-redir '=https' \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/15714007336/zip" -o "$W/reference.zip"
+          unset GH_TOKEN
+          echo "a001c14106d9ebe2e186aa8a099c46f377eba48bf691a39020c6c981f8e09e03  $W/reference.zip" | sha256sum -c -
+          python3 - "$W" <<'PY'
+          import sys, pathlib, zipfile, tarfile, hashlib, json, re
+          from urllib.parse import urlparse
+          w=pathlib.Path(sys.argv[1]); ref=w/'reference'; rebuild=w/'rebuild'
+          with zipfile.ZipFile(w/'reference.zip') as z:
+              assert set(z.namelist())=={'SHA256SUMS.txt','firebase-runtime-linux-x64.tar.gz'}
+              with z.open('firebase-runtime-linux-x64.tar.gz') as f:
+                  assert hashlib.file_digest(f,'sha256').hexdigest()=='6b4de18224a232b7d124be955b93b7b2c63b5027ac2486e1fd9fae6ff96892c6'
+              wanted={'runtime/package.json':'package.json','runtime/package-lock.json':'package-lock.json','TRANSFER_SHA256.json':'transfer.json','evidence/browser-downloads.json':'browser.json'}
+              found=set()
+              with z.open('firebase-runtime-linux-x64.tar.gz') as f, tarfile.open(fileobj=f,mode='r|gz') as t:
+                  for m in t:
+                      if m.name not in wanted: continue
+                      assert m.isfile() and m.size<10_000_000 and m.name not in found
+                      (ref/wanted[m.name]).write_bytes(t.extractfile(m).read()); found.add(m.name)
+              assert found==set(wanted)
+          for name in ('package.json','package-lock.json'):
+              (rebuild/name).write_bytes((ref/name).read_bytes())
+          p=json.loads((ref/'package.json').read_text())
+          assert p['dependencies']=={'firebase':'13.4.0','@firebase/rules-unit-testing':'6.0.0','firebase-tools':'15.36.0'}
+          assert not p.get('scripts')
+          lock=json.loads((ref/'package-lock.json').read_text()); assert lock['lockfileVersion']>=2
+          for n,v in lock['packages'].items():
+              if not n: continue
+              u=urlparse(v.get('resolved','')); assert u.scheme=='https' and u.netloc=='registry.npmjs.org' and not v.get('link'),n
+              assert re.fullmatch(r'sha512-[A-Za-z0-9+/]+={0,2}',v.get('integrity','')),n
+          expected=json.loads((ref/'transfer.json').read_text()); assert len(expected)==38296
+          for name in ('package.json','package-lock.json'):
+              assert hashlib.sha256((ref/name).read_bytes()).hexdigest()==expected[name]
+          PY
+          printf 'VERIFY_ROOT=%s\n' "$W" >> "$GITHUB_ENV"
+      - name: Independently reproduce npm files and verify registry signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$VERIFY_ROOT"
+          cd "$W/rebuild"
+          touch "$W/home/user.npmrc" "$W/home/global.npmrc"
+          export HOME="$W/home" NPM_CONFIG_USERCONFIG="$W/home/user.npmrc" NPM_CONFIG_GLOBALCONFIG="$W/home/global.npmrc"
+          export NPM_CONFIG_REGISTRY=https://registry.npmjs.org/ NPM_CONFIG_CACHE="$W/independent-cache" NPM_CONFIG_IGNORE_SCRIPTS=true NPM_CONFIG_AUDIT=false NPM_CONFIG_FUND=false NPM_CONFIG_UPDATE_NOTIFIER=false
+          unset NODE_AUTH_TOKEN NPM_TOKEN FIREBASE_TOKEN GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GCLOUD_PROJECT FIREBASE_CONFIG
+          node --version | tee "$W/evidence/node-version.txt"
+          npm --version | tee "$W/evidence/npm-version.txt"
+          npm ci --ignore-scripts --no-audit --no-fund --bin-links=false
+          npm audit signatures --json > "$W/evidence/npm-signatures.json"
+          python3 - "$W" <<'PY'
+          import sys,pathlib,json,hashlib,stat
+          w=pathlib.Path(sys.argv[1]); ref=json.loads((w/'reference/transfer.json').read_text()); expected={k:v for k,v in ref.items() if k.startswith('node_modules/')}; actual={}
+          for p in (w/'rebuild/node_modules').rglob('*'):
+              assert not p.is_symlink(),str(p)
+              if p.is_dir(): continue
+              assert stat.S_ISREG(p.stat().st_mode),str(p)
+              with p.open('rb') as f: actual[p.relative_to(w/'rebuild').as_posix()]=hashlib.file_digest(f,'sha256').hexdigest()
+          result={'expected':len(expected),'actual':len(actual),'missing':sorted(expected.keys()-actual.keys()),'extra':sorted(actual.keys()-expected.keys()),'mismatch':sorted(k for k in actual.keys()&expected.keys() if actual[k]!=expected[k])}
+          (w/'evidence/npm-byte-comparison.json').write_text(json.dumps(result,indent=2))
+          (w/'evidence/independent-npm-sha256.json').write_text(json.dumps(actual,indent=2))
+          print({k:(len(v) if isinstance(v,list) else v) for k,v in result.items()})
+          assert expected==actual,'npm installed-byte mismatch'
+          PY
+      - name: Independently verify Browser SDK bytes against Google CDN
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$VERIFY_ROOT" <<'PY'
+          import sys,pathlib,json,urllib.request,hashlib,re
+          w=pathlib.Path(sys.argv[1]); expected=json.loads((w/'reference/browser.json').read_text()); manifest=json.loads((w/'reference/transfer.json').read_text()); result={}
+          assert set(expected)=={'firebase-app.js','firebase-auth.js','firebase-firestore.js'}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): raise ValueError('Redirect refused')
+          opener=urllib.request.build_opener(NoRedirect())
+          for name,v in expected.items():
+              url='https://www.gstatic.com/firebasejs/12.5.0/'+name
+              assert v['url']==url
+              with opener.open(url,timeout=30) as r:
+                  assert r.status==200 and r.geturl()==url
+                  data=r.read(25*1024*1024+1)
+              h=hashlib.sha256(data).hexdigest(); result[name]={'url':url,'sha256':h,'bytes':len(data),'match':h==v['sha256']==manifest['vendor/firebase-12.5.0/'+name] and len(data)==v['bytes']}
+          (w/'evidence/independent-browser-sha256.json').write_text(json.dumps(result,indent=2))
+          assert all(v['match'] for v in result.values())
+          PY
+      - name: Upload verification evidence only
+        if: ${{ always() && env.VERIFY_ROOT != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: firebase-runtime-provenance-evidence
+          path: ${{ env.VERIFY_ROOT }}/evidence/*
+          if-no-files-found: warn
+          retention-days: 1
