@@ -94,4 +94,104 @@ jobs:
           # Record both here; do not present these locally generated hashes as provenance.
           print(json.dumps({'file':p.name,'bytes':p.stat().st_size,'sha256':hashlib.file_digest(p.open('rb'),'sha256').hexdigest()}))
           PY
-          
+          python3 - <<'PY'
+          import re, os, pathlib, urllib.request, urllib.parse, hashlib, json
+          base='https://www.gstatic.com/firebasejs/12.5.0/'
+          target=pathlib.Path('vendor/firebase-12.5.0')
+          evidence=pathlib.Path(os.environ['WORK_RUNTIME'])/'evidence'
+          pending=['firebase-app.js','firebase-auth.js','firebase-firestore.js']; seen={}; limit=40
+          # Discover same-version Firebase module references; reject unknown module specifiers.
+          pattern=r'''(?:\bfrom\s*|\bimport\s*(?:\(\s*)?)["']([^"']+)["']'''
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): raise ValueError('Redirect refused')
+          opener=urllib.request.build_opener(NoRedirect())
+          while pending:
+              name=pending.pop(0)
+              if name in seen: continue
+              assert len(seen)<limit and re.fullmatch(r'firebase-[a-z0-9-]+\.js',name),name
+              url=base+name
+              with opener.open(url,timeout=30) as r:
+                  assert r.status==200 and r.geturl()==url
+                  data=r.read(25*1024*1024+1); assert 0<len(data)<=25*1024*1024
+              text=data.decode('utf-8'); (target/name).write_bytes(data)
+              seen[name]={'url':url,'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data)}
+              refs=set(re.findall(pattern,text))
+              refs.update(re.findall(re.escape(base)+r'(firebase-[a-z0-9-]+\.js)',text))
+              for ref in refs:
+                  if ref.startswith(base): dep=ref[len(base):]
+                  elif ref.startswith('./'): dep=ref[2:]
+                  elif re.fullmatch(r'firebase-[a-z0-9-]+\.js',ref): dep=ref
+                  else: raise ValueError('Unapproved module reference: '+ref)
+                  assert re.fullmatch(r'firebase-[a-z0-9-]+\.js',dep),ref
+                  if dep not in seen: pending.append(dep)
+          (evidence/'browser-downloads.json').write_text(json.dumps(seen,indent=2))
+          print('CDN modules:',len(seen))
+          PY
+          for f in "$W/runtime/vendor/firebase-12.5.0/"*.js; do node --input-type=module --check < "$f"; done
+      - name: Isolated Docker runtime smoke (no Firebase service started)
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$WORK_RUNTIME"
+          # Download image in acquisition stage only; lock this run to the resolved digest.
+          docker pull node:22-bookworm
+          image="$(docker image inspect --format '{{index .RepoDigests 0}}' node:22-bookworm)"
+          [[ "$image" == *@sha256:* ]]
+          printf '%s\n' "$image" > "$W/evidence/docker-image-digest.txt"
+          cat > "$W/isolation.cjs" <<'JS'
+          const assert=require('node:assert/strict'), os=require('node:os'), fs=require('node:fs'), net=require('node:net');
+          (async()=>{
+            assert.deepEqual(Object.keys(os.networkInterfaces()).sort(),['lo']);
+            const v4=fs.readFileSync('/proc/net/route','utf8').trim().split('\n').slice(1);
+            assert(v4.every(x=>{const p=x.trim().split(/\s+/);return p[0]==='lo' && p[1]!=='00000000'}));
+            const v6=fs.readFileSync('/proc/net/ipv6_route','utf8').trim().split('\n').filter(Boolean);
+            assert(v6.every(x=>{const p=x.trim().split(/\s+/);return p.at(-1)==='lo' && !(p[0]==='0'.repeat(32) && p[1]==='00' && (parseInt(p[8],16)&1))}));
+            const s=net.createServer(c=>c.end('loopback-ok')); await new Promise((r,j)=>{s.once('error',j);s.listen(0,'127.0.0.1',r)});
+            const result=await new Promise((r,j)=>{let v='';const c=net.connect(s.address().port,'127.0.0.1');c.on('data',d=>v+=d);c.on('error',j);c.on('end',()=>r(v));});
+            await new Promise(r=>s.close(r));assert.equal(result,'loopback-ok');
+            // Direct external IP probes; no actual external connection is allowed.
+            for(const host of ['192.0.2.1','2001:db8::1']) await new Promise((resolve,reject)=>{
+              const c=net.connect({host,port:443});c.setTimeout(1500);
+              c.once('connect',()=>{c.destroy();reject(Error('External route unexpectedly available'))});
+              c.once('timeout',()=>{c.destroy();reject(Error('No immediate route rejection; inconclusive'))});
+              c.once('error',e=>{c.destroy();if(['ENETUNREACH','EHOSTUNREACH','EADDRNOTAVAIL','EAFNOSUPPORT'].includes(e.code))resolve();else reject(e)});
+            });
+            const req=require('node:module').createRequire('/runtime/package.json');
+            req('firebase/app');req('firebase/firestore');req('@firebase/rules-unit-testing');
+            console.log(JSON.stringify({interfaces:['lo'],externalIPv4:'rejected',externalIPv6:'rejected',loopback:'pass',sdkImport:'pass',emulatorStarted:false}));
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+          # No host sockets, credentials, host network, ports, or writable source mounts.
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=128m --mount "type=bind,src=$W/runtime,dst=/runtime,readonly" \
+            --mount "type=bind,src=$W/isolation.cjs,dst=/isolation.cjs,readonly" -e HOME=/tmp -e CI=true \
+            "$image" node /isolation.cjs | tee "$W/evidence/isolation.json"
+      - name: Package public runtime only and compute transfer manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$WORK_RUNTIME"; cd "$W"
+          python3 - <<'PY'
+          import pathlib, hashlib, json, stat
+          root=pathlib.Path('runtime'); manifest={}
+          for p in sorted(root.rglob('*')):
+              if p.is_symlink(): raise ValueError('Symlink refused: '+str(p))
+              if p.is_dir(): continue
+              assert stat.S_ISREG(p.stat().st_mode),str(p)
+              with p.open('rb') as f: manifest[p.relative_to(root).as_posix()]=hashlib.file_digest(f,'sha256').hexdigest()
+          assert manifest
+          pathlib.Path('TRANSFER_SHA256.json').write_text(json.dumps(manifest,indent=2))
+          print('Transfer manifest files:',len(manifest))
+          PY
+          tar -czf out/firebase-runtime-linux-x64.tar.gz runtime evidence TRANSFER_SHA256.json isolation.cjs
+          # Conservative size ceiling, not a guarantee of sufficient account storage quota.
+          test "$(stat -c%s out/firebase-runtime-linux-x64.tar.gz)" -le 419430400
+          (cd out && sha256sum firebase-runtime-linux-x64.tar.gz > SHA256SUMS.txt)
+      - name: Upload only the public runtime archive (1-day retention)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: firebase-runtime-linux-x64
+          path: ${{ env.WORK_RUNTIME }}/out/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
